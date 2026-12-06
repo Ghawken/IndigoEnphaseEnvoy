@@ -109,8 +109,11 @@ A panel device shows 0 watts and `deviceIsOnline = False` even when the sun is s
 Run **Plugins → Enphase Envoy → Log All Panels Last Heard** to see which panels are genuinely silent.
 
 
-### All Panels Offline at Once (Envoy timestamps frozen)
-If **every** panel flips to Offline together while the Envoy device still shows production watts, the Envoy's per-inverter "last report" timestamps have stopped advancing. Seen on firmware D8.3.5232: `/api/v1/production/inverters`, `inventory.json` and `device_data` all showed last-report times weeks old while the watts changed every poll and daily energy kept accumulating. Plugin 1.8.2 detects this (a panel's watts changed but its timestamp didn't) and stops using report age for online status until the timestamps move again. You'll see one warning in the log and the Envoy state `panelTimestampsFrozen` turns true. Rebooting the gateway usually restarts the timestamps. Panels the Envoy itself flags as not communicating are still shown Offline.
+### All Panels Offline at Once
+If **every** panel goes Offline together, the Envoy has stopped hearing from the microinverters. Check **Plugins → Enphase Envoy → Check Endpoints**: in `inventory.json` and `/api/v1/production/inverters` every `last_rpt_date` / `lastReportDate` will be stuck at the same time, and the `inverters` block in `production.json` has a `readingTime` from that moment too. While this lasts the Envoy keeps showing the last watts it heard, so the Envoy device can show a constant production figure (current watts equal to today's and the week's maximum) even though nothing is being produced.
+
+Usual causes, in order: the solar AC breaker or isolator has tripped, so the inverters are off; the gateway has lost its power-line link to the inverters (power-cycle it, and check it is still plugged into the same circuit); a wider inverter fault. Enlighten or the Enphase app will show the same flatline from the same time. This is not a plugin or token problem: `/ivp/peb/devstatus` returning 401 is normal with an owner token and the plugin uses other endpoints instead.
+
 ---
 
 ## Production Data Seems Wrong
