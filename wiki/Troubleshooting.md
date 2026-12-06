@@ -108,6 +108,9 @@ A panel device shows 0 watts and `deviceIsOnline = False` even when the sun is s
 ### Checking Staleness
 Run **Plugins → Enphase Envoy → Log All Panels Last Heard** to see which panels are genuinely silent.
 
+
+### All Panels Offline at Once (Envoy timestamps frozen)
+If **every** panel flips to Offline together while the Envoy device still shows production watts, the Envoy's per-inverter "last report" timestamps have stopped advancing. Seen on firmware D8.3.5232: `/api/v1/production/inverters`, `inventory.json` and `device_data` all showed last-report times weeks old while the watts changed every poll and daily energy kept accumulating. Plugin 1.8.2 detects this (a panel's watts changed but its timestamp didn't) and stops using report age for online status until the timestamps move again. You'll see one warning in the log and the Envoy state `panelTimestampsFrozen` turns true. Rebooting the gateway usually restarts the timestamps. Panels the Envoy itself flags as not communicating are still shown Offline.
 ---
 
 ## Production Data Seems Wrong
@@ -123,6 +126,9 @@ Run **Plugins → Enphase Envoy → Log All Panels Last Heard** to see which pan
 ### Unmetered Envoy
 If `typeEnvoy` = `"Unmetered"`, consumption data is not available — this is a hardware limitation, not a bug. Tick **Unmetered Envoy >7 Firmware** in device settings if you are on firmware ≥7 with an unmetered Envoy.
 
+
+### Unmetered Envoy on firmware 8.3.x: today / 7-day / lifetime energy all zero
+On firmware 8.3.x the `/api/v1/production` endpoint has stalled (returns all zeros) and `production.json` only carries current watts and lifetime for inverter-only systems. Plugin 1.8.2 reads `/ivp/pdm/energy` (works with an owner token) for today, 7-day and lifetime energy on unmetered systems. If that endpoint isn't available, lifetime comes from `production.json` and today / 7-day are calculated by the plugin from the lifetime counter (`energySource` shows `calculated`).
 ---
 
 ## Today / 7-Day Energy Equals Lifetime (Huge Values)

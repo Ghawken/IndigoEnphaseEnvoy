@@ -72,7 +72,8 @@ POWER_FORCED_OFF_TRUE = 1   # production disabled
 ENVOY_TARIFF_PATH = "/admin/lib/tariff"
 ENVOY_GRID_RELAY_PATH = "/ivp/ensemble/relay"
 ENVOY_DPEL_PATH = "/ivp/ss/dpel"
-PANEL_STALE_THRESHOLD_SECS = 25 * 60  # 15 minutes
+PANEL_STALE_THRESHOLD_SECS = 25 * 60  # 25 minutes
+PDM_ENERGY_RETRY_SECS = 30 * 60       # after /ivp/pdm/energy fails, wait this long before trying again
 POWER_STATUS_BUFFER = 100
 
 # ── Energy today / 7-day fallback ─────────────────────────────────────────
@@ -182,6 +183,9 @@ class Plugin(indigo.PluginBase):
         self.energy_history = {}        # dev.id -> tally of daily lifetime increments (see _updateEnergyHistory)
         self.energy_history_saved = {}  # dev.id -> monotonic time the tally was last written to the device state
         self.energy_source = {}         # dev.id -> {'production': 'envoy'|'calculated', 'consumption': ...}
+        self._panel_prev = {}           # dev.id -> {sn: (lastReportDate, lastReportWatts)} from the previous panel poll
+        self._panel_ts_frozen = {}      # dev.id -> True when the Envoy's per-inverter timestamps are not advancing
+        self._pdm_energy_retry = {}     # dev.id -> monotonic time after which /ivp/pdm/energy may be tried again
 
         #self.session = requests.Session()
         self.log_manual_expiry = True
@@ -2203,6 +2207,90 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Error applying PDM energy data: {error}", exc_info=True)
 
 
+    def _detectFrozenPanelTimestamps(self, dev, panels, now_epoch):
+        """
+        Work out whether the Envoy's per-inverter report timestamps have stopped
+        advancing. Seen on firmware D8.3.5232: every inverter's lastReportDate
+        (in /api/v1/production/inverters, inventory.json and device_data) sat
+        weeks in the past while the watts kept changing and daily energy kept
+        accumulating. Judging staleness by timestamp age then marks the whole
+        array offline.
+
+        Evidence that timestamps are frozen: a panel's watts changed since the
+        previous poll while its timestamp did not, and that timestamp is already
+        older than the stale threshold. Evidence they are moving again: any panel
+        with a timestamp inside the stale threshold. The decision is sticky so
+        night-time polls (no watts changes) keep the last verdict, and it is
+        persisted in the panelTimestampsFrozen state.
+        """
+        prev = self._panel_prev.get(dev.id, {})
+        current = {}
+        evidence_frozen = None
+        evidence_fresh = False
+        for panel in panels or []:
+            sn = str(panel.get('serialNumber', ''))
+            try:
+                ts = int(panel.get('lastReportDate') or 0)
+                watts = int(panel.get('lastReportWatts') or 0)
+            except (TypeError, ValueError):
+                continue
+            current[sn] = (ts, watts)
+            if ts <= 0 or panel.get('gone', False):
+                continue
+            age = now_epoch - ts
+            if age <= PANEL_STALE_THRESHOLD_SECS:
+                evidence_fresh = True
+            elif sn in prev and prev[sn][0] == ts and prev[sn][1] != watts:
+                evidence_frozen = (sn, age)
+        self._panel_prev[dev.id] = current
+
+        frozen = self._panel_ts_frozen.get(dev.id)
+        if frozen is None:
+            frozen = bool(dev.states.get('panelTimestampsFrozen', False))
+
+        if evidence_fresh and frozen:
+            frozen = False
+            self.logger.info(f"[{dev.name}] Envoy per-inverter report timestamps are advancing again; "
+                             f"panel online status is back to using report age.")
+        elif evidence_frozen and not frozen and not evidence_fresh:
+            frozen = True
+            sn, age = evidence_frozen
+            self.logger.warning(
+                f"[{dev.name}] Envoy per-inverter report timestamps appear frozen: panel {sn} changed watts "
+                f"but its last-report time is still {format_elapsed_time(age)} old (all panels alike). "
+                f"This is an Envoy firmware fault, not a panel fault. Panel online status will ignore "
+                f"report age until the timestamps move again. A gateway reboot usually clears it.")
+
+        self._panel_ts_frozen[dev.id] = frozen
+        if bool(dev.states.get('panelTimestampsFrozen', False)) != frozen:
+            try:
+                dev.updateStateOnServer('panelTimestampsFrozen', value=frozen)
+            except Exception:
+                pass  # state may not exist until the device is restarted
+        return frozen
+
+    def _getPdmProductionPcu(self, dev):
+        """
+        Return the production.pcu block from /ivp/pdm/energy, or None.
+
+        Used for unmetered systems: on firmware 8.3.x /api/v1/production has
+        stalled (all zeros) and production.json carries no today / 7-day
+        figures for inverter-only systems, but /ivp/pdm/energy still reports
+        wattsNow, wattHoursToday, wattHoursSevenDays and wattHoursLifetime for
+        the inverters and works with an owner token. Failures back off for
+        PDM_ENERGY_RETRY_SECS so a 401 doesn't add a request every poll.
+        """
+        retry_at = self._pdm_energy_retry.get(dev.id, 0)
+        if time.monotonic() < retry_at:
+            return None
+        pdm = self.getPdmEnergy(dev)
+        pcu = (pdm or {}).get('production', {}).get('pcu') if isinstance(pdm, dict) else None
+        if not pcu or not isinstance(pcu, dict):
+            self._pdm_energy_retry[dev.id] = time.monotonic() + PDM_ENERGY_RETRY_SECS
+            return None
+        self._pdm_energy_retry.pop(dev.id, None)
+        return pcu
+
     def checkThePanels_New(self,dev, thePanels=None):
         if self.debugLevel >= 2:
             self.logger.debug(u'check thepanels called')
@@ -2219,6 +2307,10 @@ class Plugin(indigo.PluginBase):
                     dev.updateStateOnServer('panelLastUpdated', value=update_time  )
                     dev.updateStateOnServer('panelLastUpdatedUTC', value=float(t.time())  )
                     now_epoch = int(t.time())
+                    # Some Envoy firmware stops advancing the per-inverter report
+                    # timestamps while still delivering fresh watts. When that is
+                    # detected, timestamp age must not be used to mark panels offline.
+                    timestamps_frozen = self._detectFrozenPanelTimestamps(dev, self.thePanels, now_epoch)
                     for paneldev in indigo.devices.iter('self.EnphasePanelDevice'):
                         for panel in self.thePanels:
                             if float(paneldev.states['serialNo']) == float(panel['serialNumber']):
@@ -2229,7 +2321,8 @@ class Plugin(indigo.PluginBase):
                                 is_stale = False
                                 if is_gone:
                                     is_stale = True
-                                elif report_ts > 0 and (now_epoch - report_ts) > PANEL_STALE_THRESHOLD_SECS:
+                                elif (not timestamps_frozen and report_ts > 0
+                                      and (now_epoch - report_ts) > PANEL_STALE_THRESHOLD_SECS):
                                     is_stale = True
 
                                 if is_stale:
@@ -3306,7 +3399,8 @@ class Plugin(indigo.PluginBase):
             updates.append({'key': state_life, 'value': int(float(lifetime))})
 
         calc = self._updateEnergyHistory(dev, kind, lifetime)
-        suspect = self._energyValuesSuspect(today, week, lifetime)
+        missing = today is None or week is None
+        suspect = missing or self._energyValuesSuspect(today, week, lifetime)
 
         if suspect and calc is not None:
             source = 'calculated'
@@ -3327,7 +3421,13 @@ class Plugin(indigo.PluginBase):
         previous = sources.get(kind)
         if previous != source:
             sources[kind] = source
-            if source == 'calculated':
+            if source == 'calculated' and missing:
+                self.logger.info(
+                    f"[{dev.name}] Envoy does not supply {kind} today/7-day energy for this system. "
+                    f"Calculating them from the lifetime counter. Today={calc['today']} Wh, "
+                    f"7-day={calc['week']} Wh ({calc['days']} day(s) of history so far)."
+                )
+            elif source == 'calculated':
                 self.logger.warning(
                     f"[{dev.name}] Envoy is reporting {kind} today/7-day energy equal to lifetime "
                     f"(Envoy firmware 8.3.5433 and later). Calculating {kind} today and 7-day energy "
@@ -3437,19 +3537,38 @@ class Plugin(indigo.PluginBase):
                     dev.updateStateOnServer('productionWattsToday',value=0)
 
             if envoyType == "Unmetered":
+                section = None
                 if "wattsNow" in data:
-                    dev.updateStateOnServer('productionWattsNow', value=int(data['wattsNow']))
+                    # /api/v1/production shape. On firmware 8.3.x this endpoint has
+                    # stalled and returns all zeros, so treat zeros as "no data".
                     productionWatts = int(data['wattsNow'])
-                    if data is not None:
-                        if 'wattHoursSevenDays' in data:
-                            dev.updateStateOnServer('production7days', value=int(data['wattHoursSevenDays']))
-                        if 'wattHoursToday' in data:
-                            dev.updateStateOnServer('productionWattsToday', value=int(data['wattHoursToday']))
-                        if 'wattHoursLifetime' in data:
-                            dev.updateStateOnServer('productionwhLifetime', value=int(data['wattHoursLifetime']))
+                    section = {'whLifetime': data.get('wattHoursLifetime'),
+                               'whToday': data.get('wattHoursToday'),
+                               'whLastSevenDays': data.get('wattHoursSevenDays')}
+                    if not productionWatts and not float(data.get('wattHoursLifetime') or 0):
+                        section = None
                 elif "production" in data:
-                    dev.updateStateOnServer("productionWattsNow", value=int(data["production"][0]["wNow"]))
-                    productionWatts = int(data["production"][0]["wNow"])
+                    # production.json shape (Unmetered >7 firmware tick box). Only the
+                    # inverters block is populated; it has wNow and whLifetime but no
+                    # today / 7-day figures.
+                    inverters = data["production"][0]
+                    productionWatts = int(inverters["wNow"])
+                    section = {'whLifetime': inverters.get('whLifetime'),
+                               'whToday': None, 'whLastSevenDays': None}
+
+                # /ivp/pdm/energy production.pcu has the full set for inverter-only
+                # systems. Prefer it when available (any token type).
+                pcu = self._getPdmProductionPcu(dev)
+                if pcu and float(pcu.get('wattHoursLifetime') or 0) > 0:
+                    section = {'whLifetime': pcu.get('wattHoursLifetime'),
+                               'whToday': pcu.get('wattHoursToday'),
+                               'whLastSevenDays': pcu.get('wattHoursSevenDays')}
+                    if not productionWatts and pcu.get('wattsNow') is not None:
+                        productionWatts = int(pcu['wattsNow'])
+
+                dev.updateStateOnServer('productionWattsNow', value=int(productionWatts))
+                if section and section.get('whLifetime') is not None:
+                    self._applyEnergyValues(dev, 'production', section)
 
             if envoyType == "Metered":
                 totalConsumption = self._repairTotalConsumption(dev, data) if "consumption" in data else None

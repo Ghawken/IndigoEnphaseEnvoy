@@ -51,6 +51,7 @@ The screenshot below shows all states from a live Envoy-S Metered with an instal
 | `netconsumptionwhLifetime` | Number | Lifetime net consumption (Wh) |
 | `energySource` | String | Where today/7-day energy comes from: `envoy` (values as sent by the Envoy) or `calculated` (plugin tally from the lifetime counter, used when the Envoy sends today/week equal to lifetime, as firmware 8.3.5433 and later does). Adds `(total = net + production)` when total consumption is being rebuilt from net + production (firmware 8.3.5433+) |
 | `energyHistory` | String | Internal JSON tally of daily lifetime increments used for the calculated values. Not for display. |
+| `panelTimestampsFrozen` | Boolean | True when the Envoy's per-inverter report timestamps have stopped advancing (firmware fault). While true, panel online status ignores report age. |
 
 ### Inverter Summary
 

@@ -283,6 +283,11 @@
         <TriggerLabel>Energy Lifetime Tally (internal)</TriggerLabel>
         <ControlPageLabel>Energy Lifetime Tally (internal)</ControlPageLabel>
       </State>
+      <State id="panelTimestampsFrozen">
+        <ValueType>Boolean</ValueType>
+        <TriggerLabel>Envoy Panel Report Timestamps Frozen</TriggerLabel>
+        <ControlPageLabel>Envoy Panel Report Timestamps Frozen</ControlPageLabel>
+      </State>
       <State id="storageActiveCount">
         <ValueType>Number</ValueType>
         <TriggerLabel>Storage Number Active</TriggerLabel>
