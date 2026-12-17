@@ -67,7 +67,7 @@ The plugin:
 1. Uses the **PKCE OAuth flow** (same as the Envoy web UI) to authenticate with Enlighten.
 2. Exchanges the authorisation code for a JWT directly from the local Envoy at `/auth/get_jwt`.
 3. Validates the token against `/auth/check_jwt` on the Envoy.
-4. Caches the token in the device's plugin props and refreshes it automatically when it is within **7 days** of expiry.
+4. Caches the token in the device's plugin props and refreshes it automatically before it expires (see **Token Refresh and Enphase Outages** below).
 
 **Fallback:** If the PKCE flow fails (e.g. MFA is enabled on the account), the plugin falls back to the `pyenphase` cloud token flow.
 
@@ -79,7 +79,22 @@ The plugin:
 | Credentials changed in device settings | Saved token is cleared immediately. |
 | Token mode changed (generate ↔ manual) | `token_source` is reset; new token is fetched. |
 | Plugin prefs → "Force clear tokens" | All generated tokens cleared at next startup. |
-| Token within 7 days of expiry | Automatic silent refresh. |
+| Token nearing expiry | Automatic refresh: 2 hours before expiry for 12-hour installer tokens, or when a quarter of the lifetime remains (at most 30 days early) for long owner tokens. |
+| Envoy rejects the token (HTTP 401) | One forced refresh, at most once every 15 minutes. |
+
+### Token Refresh and Enphase Outages
+
+A generated token comes from the Enphase cloud, so a refresh fails whenever Enlighten or Entrez is down (for example `Enphase cloud returned HTTP 502`). From 1.8.4:
+
+- The plugin keeps using the current token while refreshes fail. Because refresh starts 2 hours before expiry, a cloud outage shorter than that never reaches the Envoy.
+- Failed refreshes back off: retry after 2, 5, 10, then every 15 minutes, until one succeeds. Once the current token has expired the wait is capped at 5 minutes. Only one refresh runs at a time per Envoy; other requests carry on with the current token instead of waiting.
+- Every refresh has a hard time limit (90 s PKCE, 60 s pyenphase cloud, 30 s Envoy check, 240 s overall), so an unreachable cloud or Envoy can no longer stall polling.
+- One warning is logged per situation, naming the cloud error and whether the current token is still valid. A second warning is logged if the token expires during the outage. Repeats go to the debug log.
+- When a refresh succeeds after failures, an info line says how many attempts failed.
+- The MFA hint is only shown when Enlighten actually rejects the login (HTTP 401/403 or no session ID), not for cloud outages.
+- Restarting the device (or editing its settings) clears the back-off and retries immediately.
+
+If the token has already expired and the cloud stays down, the Envoy will return HTTP 401 until a refresh succeeds. A manual token from [entrez.enphaseenergy.com](https://entrez.enphaseenergy.com/) avoids the cloud dependency for its ~1 year life.
 
 ### Token Type at Startup
 

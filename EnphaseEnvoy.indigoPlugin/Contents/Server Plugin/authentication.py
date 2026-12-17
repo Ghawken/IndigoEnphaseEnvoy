@@ -32,6 +32,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import re
 import secrets
 import string
 import time
@@ -50,6 +51,52 @@ from pyenphase.ssl import NO_VERIFY_SSL_CONTEXT
 ENLIGHTEN_LOGIN_URL = "https://entrez.enphaseenergy.com/login"
 ENDPOINT_URL_GET_JWT = "https://{}/auth/get_jwt"
 ENDPOINT_URL_CHECK_JWT = "https://{}/auth/check_jwt"
+
+# Hard time limits for each stage of a token refresh. pyenphase wraps its
+# cloud POSTs and check_jwt in tenacity @retry on aiohttp.ClientError with no
+# stop condition, so with the internet or the Envoy unreachable it retries
+# forever. These limits guarantee refresh_token() always returns, so the
+# caller's lock is released and polling carries on.
+PKCE_FLOW_BUDGET_SECS = 90
+CLOUD_FLOW_BUDGET_SECS = 60
+VALIDATE_BUDGET_SECS = 30
+TOTAL_REFRESH_BUDGET_SECS = 240
+
+
+class TokenRefreshError(ValueError):
+    """Raised when no token could be obtained.
+
+    ``reason`` is a short, user-facing description of the most relevant
+    failure. ``login_rejected`` is True only when Enlighten actually refused
+    the credentials (or MFA blocked the login), as opposed to the cloud being
+    down or unreachable, which is worth retrying.
+    """
+
+    def __init__(self, message: str, reason: str, login_rejected: bool = False) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.login_rejected = login_rejected
+
+
+def describe_token_failure(exc: BaseException) -> tuple[str, bool]:
+    """Return (short reason, login_rejected) for a token-flow exception."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timed out contacting Enphase", False
+    if aiohttp is not None and isinstance(exc, aiohttp.ClientConnectionError):
+        return f"could not connect to Enphase ({exc.__class__.__name__})", False
+    msg = str(exc) or exc.__class__.__name__
+    low = msg.lower()
+    if "multi factor" in low or "mfa" in low:
+        return "Enlighten login blocked, multi-factor authentication appears to be enabled", True
+    m = re.search(r"(?:HTTP\s+|:\s)([1-5]\d\d)\b", msg)
+    code = int(m.group(1)) if m else None
+    if code is not None and code >= 500:
+        return f"Enphase cloud returned HTTP {code}", False
+    if code in (401, 403) and "login" in low:
+        return f"Enlighten rejected the login (HTTP {code})", True
+    if code is not None:
+        return f"HTTP {code}: {msg[:120]}", False
+    return msg[:160], False
 
 
 def _random_content(length: int) -> str:
@@ -116,6 +163,7 @@ class EnphaseTokenManager:
 
         self.did_refresh: bool = False
         self.last_error: Optional[str] = None
+        self.last_login_rejected: bool = False
 
         if EnvoyTokenAuth is None or aiohttp is None:
             raise RuntimeError(
@@ -184,6 +232,7 @@ class EnphaseTokenManager:
         """
         self.did_refresh = False
         self.last_error = None
+        self.last_login_rejected = False
 
         if not self.cloud_username or not self.cloud_password or not self.envoy_serial:
             raise ValueError(
@@ -192,17 +241,20 @@ class EnphaseTokenManager:
             )
 
         try:
-            token = self._run_async(self._async_refresh_and_validate())
+            token = self._run_async(
+                asyncio.wait_for(self._async_refresh_and_validate(), TOTAL_REFRESH_BUDGET_SECS)
+            )
             self.did_refresh = True
             return token
         except Exception as e:
-            msg = str(e)
-            self.last_error = msg
-            # A common real-world cause: MFA enabled → cloud login fails
-            self.logger.error(
-                "Token refresh failed. If your Enlighten account has MFA enabled, disable it or use a manually generated token. Error: %s",
-                msg,
-            )
+            # The caller (plugin) decides how loudly to report this and when
+            # to retry; keep this layer quiet so an outage doesn't spam the log.
+            if isinstance(e, TokenRefreshError):
+                self.last_error = e.reason
+                self.last_login_rejected = e.login_rejected
+            else:
+                self.last_error, self.last_login_rejected = describe_token_failure(e)
+            self.logger.debug("Token refresh failed: %s", e)
             raise
 
     # -------------------------
@@ -352,44 +404,59 @@ class EnphaseTokenManager:
         """Obtain a fresh token: try PKCE OAuth first, then pyenphase cloud."""
 
         new_token: str | None = None
+        failures: list[tuple[str, BaseException]] = []
 
         # ── Attempt 1: PKCE OAuth (vincentwolsink) ──
         try:
-            self.logger.info("Token refresh: trying PKCE OAuth flow (Envoy web-UI style)…")
-            new_token = await self._async_pkce_fetch_token()
+            self.logger.debug("Token refresh: trying PKCE OAuth flow (Envoy web-UI style)…")
+            new_token = await asyncio.wait_for(self._async_pkce_fetch_token(), PKCE_FLOW_BUDGET_SECS)
             self.logger.info("PKCE OAuth flow succeeded.")
             self._log_token_details(new_token, "PKCE")
         except Exception as exc:
-            self.logger.warning("PKCE OAuth flow failed (%r). Falling back to pyenphase cloud flow.", exc)
+            failures.append(("PKCE", exc))
+            self.logger.debug("PKCE OAuth flow failed (%r). Falling back to pyenphase cloud flow.", exc)
 
         # ── Attempt 2: pyenphase cloud (original) ──
         if not new_token:
             try:
-                self.logger.info("Token refresh: trying pyenphase cloud flow…")
+                self.logger.debug("Token refresh: trying pyenphase cloud flow…")
                 assert aiohttp is not None
                 assert NO_VERIFY_SSL_CONTEXT is not None
 
-                connector = aiohttp.TCPConnector(ssl=NO_VERIFY_SSL_CONTEXT)
-                timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+                async def _cloud_flow() -> None:
+                    connector = aiohttp.TCPConnector(ssl=NO_VERIFY_SSL_CONTEXT)
+                    timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+                    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as client:
+                        self.logger.debug("Calling pyenphase EnvoyTokenAuth.refresh()")
+                        await self._auth.refresh()
+                        self.logger.debug("Calling pyenphase EnvoyTokenAuth.setup() for local validation")
+                        await self._auth.setup(client)
 
-                async with aiohttp.ClientSession(connector=connector, timeout=timeout) as client:
-                    self.logger.debug("Calling pyenphase EnvoyTokenAuth.refresh()")
-                    await self._auth.refresh()
-                    self.logger.debug("Calling pyenphase EnvoyTokenAuth.setup() for local validation")
-                    await self._auth.setup(client)
+                await asyncio.wait_for(_cloud_flow(), CLOUD_FLOW_BUDGET_SECS)
 
                 new_token = getattr(self._auth, "token", None)
                 if new_token:
                     self.logger.info("pyenphase cloud flow succeeded.")
                     self._log_token_details(new_token, "pyenphase cloud")
             except Exception as exc:
-                self.logger.error("pyenphase cloud flow also failed: %s", exc)
+                failures.append(("pyenphase cloud", exc))
+                self.logger.debug("pyenphase cloud flow also failed: %s", exc)
 
         if not new_token:
-            raise ValueError("Both PKCE and pyenphase token flows failed. Check credentials and network.")
+            described = [(name, *describe_token_failure(exc)) for name, exc in failures]
+            # A real credential rejection matters most; otherwise prefer the
+            # cloud error (5xx / connection) as it explains an outage.
+            rejected = [d for d in described if d[2]]
+            pick = rejected[0] if rejected else (described[-1] if described else ("token", "no token returned", False))
+            detail = "; ".join(f"{name}: {exc}" for name, exc in failures) or "no token returned"
+            raise TokenRefreshError(
+                f"Both PKCE and pyenphase token flows failed ({detail})",
+                reason=pick[1],
+                login_rejected=bool(rejected),
+            )
 
         # ── Validate with local Envoy (/auth/check_jwt) ──
-        try:
+        async def _validate() -> None:
             envoy_connector = aiohttp.TCPConnector(ssl=NO_VERIFY_SSL_CONTEXT)
             async with aiohttp.ClientSession(
                 connector=envoy_connector,
@@ -401,14 +468,16 @@ class EnphaseTokenManager:
                 ) as check_resp:
                     if check_resp.status == 200:
                         self.logger.debug("Token validated against local Envoy (/auth/check_jwt).")
-
                     else:
                         self.logger.warning(
                             "Token check_jwt returned HTTP %s — token may not be accepted by Envoy.",
                             check_resp.status,
                         )
+
+        try:
+            await asyncio.wait_for(_validate(), VALIDATE_BUDGET_SECS)
         except Exception as exc:
-            self.logger.warning("Could not validate token with local Envoy: %s", exc)
+            self.logger.warning("Could not validate token with local Envoy: %r", exc)
 
         exp_ts = self._jwt_exp_ts(new_token)
         self._state = TokenState(token=new_token, exp_ts=exp_ts, fetched_ts=int(time.time()))
@@ -422,7 +491,7 @@ class EnphaseTokenManager:
     def _log_token_details(self, token: str, flow_name: str) -> None:
         """Log the full token and decoded JWT claims to help identify token type."""
         self.logger.info("Token obtained via %s flow:", flow_name)
-        self.logger.info("  Token: %s", token)
+        self.logger.debug("  Token: %s…%s (%d chars)", token[:8], token[-6:], len(token))
         try:
             payload = jwt.decode(token, options={"verify_signature": False})
             user_type = payload.get("enphaseUser", "<missing>")

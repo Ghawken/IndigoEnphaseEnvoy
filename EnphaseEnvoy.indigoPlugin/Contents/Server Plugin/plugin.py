@@ -74,6 +74,17 @@ ENVOY_GRID_RELAY_PATH = "/ivp/ensemble/relay"
 ENVOY_DPEL_PATH = "/ivp/ss/dpel"
 PANEL_STALE_THRESHOLD_SECS = 25 * 60  # 25 minutes
 PDM_ENERGY_RETRY_SECS = 30 * 60       # after /ivp/pdm/energy fails, wait this long before trying again
+
+# ── Generated token refresh ──
+# PKCE tokens are installer tokens that live 12 h, so the plugin needs the
+# Enphase cloud twice a day. Refresh well before expiry and keep using the
+# current token while the cloud is unavailable.
+TOKEN_REFRESH_MARGIN_SECS = 2 * 3600          # short tokens: refresh when 2 h remain
+TOKEN_LONG_LIFETIME_SECS = 2 * 24 * 3600      # tokens longer than this are "long" (owner tokens, ~1 year)
+TOKEN_LONG_MARGIN_MAX_SECS = 30 * 24 * 3600   # long tokens: refresh at 1/4 lifetime remaining, at most 30 days early
+TOKEN_RETRY_STEPS_SECS = (2 * 60, 5 * 60, 10 * 60, 15 * 60)  # back-off after failed refreshes, then every 15 min
+TOKEN_FORCED_REFRESH_MIN_SECS = 15 * 60       # at most one 401-triggered refresh per device in this window
+TOKEN_RETRY_EXPIRED_MAX_SECS = 5 * 60         # once the token has expired requests fail anyway, so retry at least this often
 POWER_STATUS_BUFFER = 100
 
 # ── Energy today / 7-day fallback ─────────────────────────────────────────
@@ -184,6 +195,10 @@ class Plugin(indigo.PluginBase):
         self.energy_history_saved = {}  # dev.id -> monotonic time the tally was last written to the device state
         self.energy_source = {}         # dev.id -> {'production': 'envoy'|'calculated', 'consumption': ...}
         self._pdm_energy_retry = {}     # dev.id -> monotonic time after which /ivp/pdm/energy may be tried again
+        self._token_retry = {}          # dev.id -> {'next': monotonic, 'failures': n, 'reason': str, 'expired': bool}
+        self._token_forced_at = {}      # dev.id -> monotonic time of the last 401-triggered refresh
+        self._token_last_failure = {}   # dev.id -> (reason, login_rejected) from the last failed refresh
+        self._token_locks = {}          # dev.id -> threading.Lock, one refresh at a time per Envoy
 
         #self.session = requests.Session()
         self.log_manual_expiry = True
@@ -468,6 +483,10 @@ class Plugin(indigo.PluginBase):
         dev.updateStateOnServer('deviceIsOnline', value=True, uiValue="Online")
 
         self.generated_token.pop(dev.id, None)
+        # Device restart (e.g. after editing credentials): retry a token refresh straight away.
+        self._token_retry.pop(dev.id, None)
+        self._token_forced_at.pop(dev.id, None)
+        self._token_last_failure.pop(dev.id, None)
     # Also clear persisted generated token so that credential changes
     # (e.g. owner → installer) take effect immediately instead of
     # re-using the old cached token until it expires.
@@ -604,10 +623,7 @@ class Plugin(indigo.PluginBase):
         - If refresh succeeds, persist the new token
         """
         try:
-            self.logger.info(
-                "Obtaining Enphase token (pyenphase). "
-                "A valid token is typically needed for local Envoy API access."
-            )
+            self.logger.debug("Obtaining Enphase token from the Enphase cloud.")
 
             # 1) Get any existing token you may already have stored
             # Prefer device plugin props if you store per-device; otherwise pluginPrefs.
@@ -644,14 +660,19 @@ class Plugin(indigo.PluginBase):
                 timeout_seconds=60,
             )
 
-            # 4) Get token (refreshes only if needed)
-            token_raw = tm.get_token()
+            # 4) Get a fresh token. The caller (_ensure_generated_token) has
+            # already decided a refresh is due, so always refresh here.
+            try:
+                token_raw = tm.get_token(force_refresh=True)
+            except Exception:
+                self._token_last_failure[dev.id] = (tm.last_error or "unknown error", bool(tm.last_login_rejected))
+                raise
 
             if not token_raw or not token_raw.strip():
                 raise Exception("No token returned from token manager.")
 
             # 6) Do NOT log full token
-            self.logger.debug(f"Enphase token ready {token_raw})")
+            self.logger.debug(f"Enphase token ready ({len(token_raw)} chars)")
             self.generated_token[dev.id] = token_raw
             self._log_token_info(token_raw, dev, source="newly generated")
             localPropsCopy = dev.pluginProps
@@ -661,9 +682,113 @@ class Plugin(indigo.PluginBase):
 
             return token_raw
 
-        except Exception:
+        except Exception as exc:
+            if dev.id not in self._token_last_failure:
+                self._token_last_failure[dev.id] = (str(exc)[:160] or exc.__class__.__name__, False)
             self.logger.debug("Exception getting token:", exc_info=True)
             return None
+
+    def _token_refresh_status(self, token):
+        """Return (expired, refresh_due, exp_ts) for a JWT.
+
+        Short tokens (installer, 12 h) are due when TOKEN_REFRESH_MARGIN_SECS
+        remain. Long tokens (owner, ~1 year) are due when a quarter of their
+        lifetime remains, capped at TOKEN_LONG_MARGIN_MAX_SECS. An unreadable
+        token counts as expired.
+        """
+        if not token:
+            return True, True, 0
+        try:
+            claims = jwt.decode(token, options={"verify_signature": False}, algorithms=["ES256"])
+            exp_ts = int(claims.get("exp") or 0)
+            iat_ts = int(claims.get("iat") or 0)
+        except Exception:
+            self.logger.debug("Could not decode token expiry", exc_info=True)
+            return True, True, 0
+        if not exp_ts:
+            return True, True, 0
+        now = int(t.time())
+        lifetime = exp_ts - iat_ts if iat_ts and exp_ts > iat_ts else 0
+        if lifetime > TOKEN_LONG_LIFETIME_SECS:
+            margin = min(lifetime // 4, TOKEN_LONG_MARGIN_MAX_SECS)
+        else:
+            margin = TOKEN_REFRESH_MARGIN_SECS
+            if lifetime:
+                margin = min(margin, lifetime // 2)  # never "due" straight after issue
+        expired = now >= exp_ts - 60
+        return expired, expired or now >= exp_ts - margin, exp_ts
+
+    def _ensure_generated_token(self, dev, username, password, force=False):
+        """Return the token to use for this device, refreshing it when due.
+
+        One refresh at a time per Envoy; callers that arrive while a refresh
+        is running, or while a failed refresh is backing off, get the current
+        token. While the cloud is down the current token keeps being used
+        until it actually expires. ``force`` (after a 401 from the Envoy)
+        refreshes even if the token looks valid, at most once per
+        TOKEN_FORCED_REFRESH_MIN_SECS.
+        """
+        current = self.generated_token.get(dev.id, "")
+        expired, due, exp_ts = self._token_refresh_status(current)
+        now = time.monotonic()
+        if force:
+            last_forced = self._token_forced_at.get(dev.id)
+            if last_forced is not None and now - last_forced < TOKEN_FORCED_REFRESH_MIN_SECS:
+                force = False
+        if not (force or due):
+            return current
+
+        state = self._token_retry.get(dev.id)
+        if state and now < state["next"]:
+            return current  # backing off after a failure
+
+        lock = self._token_locks.setdefault(dev.id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return current  # another thread is refreshing this Envoy's token right now
+        try:
+            if force:
+                self._token_forced_at[dev.id] = now
+                self.logger.info(f"[{dev.name}] Envoy rejected the current token (HTTP 401); requesting a new one.")
+            self._token_last_failure.pop(dev.id, None)
+            new_token = self.get_enphasetoken(username, password, self.serial_number_full.get(dev.id, ""), dev)
+            if new_token:
+                if state and state.get("failures"):
+                    self.logger.info(f"[{dev.name}] Enphase token refreshed after "
+                                     f"{state['failures']} failed attempt{'s' if state['failures'] != 1 else ''}.")
+                self._token_retry.pop(dev.id, None)
+                self.generated_token[dev.id] = new_token
+                return new_token
+
+            reason, rejected = self._token_last_failure.get(dev.id, ("unknown error", False))
+            failures = (state["failures"] if state else 0) + 1
+            delay = TOKEN_RETRY_STEPS_SECS[min(failures - 1, len(TOKEN_RETRY_STEPS_SECS) - 1)]
+            expired_now, _, exp_ts = self._token_refresh_status(current)
+            if expired_now:
+                delay = min(delay, TOKEN_RETRY_EXPIRED_MAX_SECS)
+            self._token_retry[dev.id] = {"next": time.monotonic() + delay, "failures": failures,
+                                         "reason": reason, "expired": expired_now}
+
+            if current and not expired_now:
+                token_note = (f"Still using the current token, valid until "
+                              f"{datetime.datetime.fromtimestamp(exp_ts).strftime('%c')}.")
+            else:
+                token_note = "The current token has expired, so the Envoy will reject requests until a refresh succeeds."
+            if rejected:
+                token_note += (" Check the Enphase username and password in the device settings. If the Enlighten "
+                               "account has multi-factor authentication enabled, disable it or use a manual token.")
+
+            # One warning per distinct situation; repeats of the same failure go to debug.
+            loud = (state is None or state.get("reason") != reason
+                    or (expired_now and not state.get("expired")))
+            msg = (f"[{dev.name}] Enphase token refresh failed: {reason}. Will retry in "
+                   f"{delay // 60} min (attempt {failures}). {token_note}")
+            if loud:
+                self.logger.warning(msg)
+            else:
+                self.logger.debug(msg)
+            return current
+        finally:
+            lock.release()
 ###
 ##
     # ── Power Production Control ────────────────────────────────────────
@@ -1074,27 +1199,6 @@ class Plugin(indigo.PluginBase):
             return int(payload.get("exp")) if payload.get("exp") else None
         except Exception:
             return None
-
-    def _is_enphase_token_expired(self, token):
-        try:
-            decode = jwt.decode( token, options={"verify_signature": False}, algorithms="ES256"  )
-            exp_epoch = decode["exp"]
-            self.logger.debug(f"Decoded Token:\n{decode}")
-            # allow a buffer so we can try and grab it sooner
-            exp_epoch -= 900
-            exp_time = datetime.datetime.fromtimestamp(exp_epoch)
-            self.generated_token_expiry = exp_time
-            # refresh 5 minutes before actual expiry to avoid failed requests
-            refresh_time = datetime.datetime.fromtimestamp(exp_epoch - 300)
-            if datetime.datetime.now() < refresh_time:
-                self.logger.debug("Enphase Token expires at: %s", exp_time)
-                return False
-            else:
-                self.logger.debug("Enphase Token expiring soon/expired (actual expiry: %s) — refreshing proactively", exp_time)
-                return True
-        except:
-            self.logger.exception("Exception with check expired token.  Perhaps Crytography not installed?")
-            return False
 
     def _get_token_type(self, token):
         """Return the enphaseUser field from the JWT payload ('owner' or 'installer'), or 'unknown'."""
@@ -1727,7 +1831,9 @@ class Plugin(indigo.PluginBase):
 
             # Load token into runtime cache (after the one-time log)
             if saved_is_generated:
-                self.generated_token[dev.id] = dev.pluginProps.get("auth_token", "") or self.generated_token.get(dev.id, "")
+                # In-memory token wins: it is cleared on device start, and after a
+                # refresh this dev object's pluginProps may still hold the old token.
+                self.generated_token[dev.id] = self.generated_token.get(dev.id, "") or dev.pluginProps.get("auth_token", "")
 
             if username == "":
                 self.logger.error("To Generate a token you must enter username in device edit settings for enphase")
@@ -1735,10 +1841,7 @@ class Plugin(indigo.PluginBase):
             if password == "":
                 self.logger.error("To Generate a token you must enter password in device edit settings for enphase")
                 return headers
-            if (not self.generated_token.get(dev.id, "")) or self._is_enphase_token_expired(self.generated_token[dev.id]):
-                self.get_enphasetoken(username, password, self.serial_number_full.get(dev.id,""), dev)
-                # (optional but safe) reload in case get_enphasetoken saved to pluginProps
-                self.generated_token[dev.id] = dev.pluginProps.get("auth_token", "") or self.generated_token.get(dev.id,"")
+            self._ensure_generated_token(dev, username, password)
             headers = {"Accept": "application/json",  "Authorization": "Bearer " + str(self.generated_token.get(dev.id, ""))}
 
         return headers
@@ -2060,6 +2163,13 @@ class Plugin(indigo.PluginBase):
             self.logger.debug(f"\n Using URL {url}\n Cookies: {session.cookies.get_dict()}\n Headers {headers}")
             r = self._get( url, headers=headers)
             #r = self.session.get(url, timeout=35, headers=headers, verify=False, allow_redirects=True)
+            if r.status_code == 401 and dev.pluginProps.get('generate_token', False):
+                old_token = self.generated_token.get(dev.id, "")
+                new_token = self._ensure_generated_token(dev, dev.pluginProps.get("enphase_user", ""),
+                                                         dev.pluginProps.get("enphase_password", ""), force=True)
+                if new_token and new_token != old_token:
+                    headers = self.create_headers(dev)
+                    r = self._get(url, headers=headers)
             if r.status_code != 200:
                 raise Exception(f"HTTP {r.status_code} from {url}")
             result = r.json()

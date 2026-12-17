@@ -40,6 +40,7 @@ Error connecting to Device: My Envoy  (HTTP 401 from https://192.168.1.50/produc
 | Wrong token mode | Old firmware uses no token + HTTP. New firmware uses HTTPS + JWT. |
 | Token is for a different Envoy | Each Envoy requires its own token bound to its serial number. |
 | MFA enabled on account | Auto-generated token flow fails with MFA. Use a manual token. |
+| Enphase cloud down (`HTTP 502`, timeouts) | Auto-generated: nothing to fix. The plugin keeps the current token and retries with back-off (2, 5, 10, then every 15 min; every 5 min once the token has expired). See [Authentication](Authentication.md#token-refresh-and-enphase-outages). |
 | Token not yet propagated | After generating a new auto-token, wait 30–60 seconds for the first poll. |
 
 ### Force Token Regeneration
